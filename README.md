@@ -8,6 +8,12 @@ location. From the list you can inspect commit history, review local changes,
 or remove a worktree. Repositories and their worktrees are displayed as a
 tree.
 
+Press **c** in the worktree list to calculate each checkout's size. The size
+column shows `--` until then, and the repository row shows the sum of its
+worktrees. The scan includes file contents under each checkout, including
+untracked files and Git metadata, without following symbolic links.
+Worktrees with no HEAD or an unavailable checkout keep `--` in the size column.
+
 ## Build
 
 You need a current Rust toolchain.
@@ -68,6 +74,7 @@ Branch mode can also be combined with `--recursive`.
 | l | Show the selected worktree or branch's latest commits |
 | s | Show status and upstream information |
 | d | Delete the selected linked worktree or local branch |
+| c (worktree mode) | Calculate worktree sizes |
 | r | Refresh the worktree list |
 | Esc or q | Return to the worktree list |
 | q from the worktree list | Quit |

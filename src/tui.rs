@@ -1,5 +1,8 @@
 use std::{
     io::{self},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,20 +13,26 @@ use crossterm::{
     execute,
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
 };
+use human_format::{Formatter, Scales};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear as ClearWidget, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear as ClearWidget, List, ListItem, ListState, Paragraph, Row,
+        Table, TableState, Wrap,
+    },
 };
+use rayon::prelude::*;
 
 use crate::git::{
     BranchDeleteResult, BranchDeletionAssessment, BranchInfo, BranchStatus, ChangeCounts,
     DeleteResult, DeletionAssessment, LogEntry, RepositoryManager, StatusArea, UpstreamState,
     WorktreeInfo, WorktreeKey, WorktreeStatus,
 };
+use crate::size::directory_size;
 
 pub fn run(repositories: Vec<RepositoryManager>, recursive: bool, branches: bool) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
@@ -32,13 +41,16 @@ pub fn run(repositories: Vec<RepositoryManager>, recursive: bool, branches: bool
     let mut app = App::new(repositories, recursive, branches)?;
 
     loop {
+        app.process_size_results();
         terminal
             .draw(|frame| app.render(frame))
             .context("failed to draw the interface")?;
         if app.process_pending_deletion() || app.process_pending_branch_deletion() {
             continue;
         }
-        if let Event::Key(key) = event::read().context("failed to read terminal input")?
+        if (!app.sizes_pending()
+            || event::poll(Duration::from_millis(100)).context("failed to poll terminal input")?)
+            && let Event::Key(key) = event::read().context("failed to read terminal input")?
             && app.handle_key(key)?
         {
             break;
@@ -141,6 +153,22 @@ struct RepositoryGroup {
     repository: RepositoryManager,
     worktrees: Vec<WorktreeInfo>,
     branches: Vec<BranchInfo>,
+    sizes: Vec<SizeState>,
+}
+
+#[derive(Clone, Debug)]
+enum SizeState {
+    Uncalculated,
+    Pending,
+    Ready(u64),
+    Failed(String),
+}
+
+struct SizeResult {
+    generation: u64,
+    repository_index: usize,
+    worktree_index: usize,
+    result: Result<u64, String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,6 +187,10 @@ struct App {
     hide_without_linked: bool,
     page_size: usize,
     mode: ExploreMode,
+    sizes_enabled: bool,
+    size_generation: u64,
+    size_sender: Sender<SizeResult>,
+    size_receiver: Receiver<SizeResult>,
 }
 
 impl App {
@@ -177,6 +209,7 @@ impl App {
                     Vec::new()
                 };
                 Ok(RepositoryGroup {
+                    sizes: vec![SizeState::Uncalculated; worktrees.len()],
                     repository,
                     worktrees,
                     branches,
@@ -190,6 +223,7 @@ impl App {
                 !group.worktrees.is_empty()
             }
         }) as usize;
+        let (size_sender, size_receiver) = mpsc::channel();
         Ok(Self {
             repositories,
             selected,
@@ -203,6 +237,10 @@ impl App {
             } else {
                 ExploreMode::Worktrees
             },
+            sizes_enabled: false,
+            size_generation: 0,
+            size_sender,
+            size_receiver,
         })
     }
 
@@ -531,22 +569,25 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(2)])
             .split(area);
-        let mut items = Vec::new();
+        let mut rows = Vec::new();
         for group in self
             .repositories
             .iter()
             .filter(|group| self.group_is_visible(group))
         {
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled("▾ ", Style::default().fg(Color::Magenta)),
-                Span::styled(
-                    group.repository.root().display().to_string(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-            ])));
+            rows.push(Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled("▾ ", Style::default().fg(Color::Magenta)),
+                    Span::styled(
+                        group.repository.root().display().to_string(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                Cell::from(repository_size(&group.sizes)),
+            ]));
             let last_index = group.worktrees.len().saturating_sub(1);
             for (worktree_index, worktree) in group.worktrees.iter().enumerate() {
-                let row_index = items.len();
+                let row_index = rows.len();
                 let mut markers = Vec::new();
                 if matches!(worktree.key, WorktreeKey::Main) {
                     markers.push("main");
@@ -577,26 +618,29 @@ impl App {
                 } else {
                     "  ├─ "
                 };
-                items.push(ListItem::new(Line::from(vec![
-                    Span::styled(connector, Style::default().fg(Color::DarkGray)),
-                    Span::styled(format!("{head:<8} "), metadata_style),
-                    Span::styled(format!("{age:<10} "), metadata_style),
-                    Span::styled(
-                        format!("{:<20} ", worktree.reference_label()),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::raw(worktree.path.display().to_string()),
-                    Span::styled(marker, Style::default().fg(Color::Yellow)),
-                ])));
+                rows.push(Row::new(vec![
+                    Cell::from(Line::from(vec![
+                        Span::styled(connector, Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{head:<8} "), metadata_style),
+                        Span::styled(format!("{age:<10} "), metadata_style),
+                        Span::styled(
+                            format!("{:<20} ", worktree.reference_label()),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Span::raw(worktree.path.display().to_string()),
+                        Span::styled(marker, Style::default().fg(Color::Yellow)),
+                    ])),
+                    Cell::from(size_label(&group.sizes[worktree_index])),
+                ]));
             }
         }
-        let list = List::new(items)
+        let table = Table::new(rows, [Constraint::Min(1), Constraint::Length(12)])
             .block(
                 Block::default()
                     .borders(Borders::ALL)
                     .title(" Repositories and worktrees "),
             )
-            .highlight_style(
+            .row_highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
                     .add_modifier(Modifier::BOLD),
@@ -607,8 +651,8 @@ impl App {
         } else {
             Some(self.selected.min(self.row_count() - 1))
         };
-        let mut state = ListState::default().with_selected(selected);
-        frame.render_stateful_widget(list, chunks[0], &mut state);
+        let mut state = TableState::default().with_selected(selected);
+        frame.render_stateful_widget(table, chunks[0], &mut state);
 
         let help = self.message.as_deref().map_or_else(
             || {
@@ -622,7 +666,7 @@ impl App {
                     ""
                 };
                 format!(
-                    "↑/↓ or j/k select   PgUp/PgDn page   l logs   s status   d delete   r refresh{filter_help}   q quit"
+                    "↑/↓ or j/k select   PgUp/PgDn page   l logs   s status   d delete   c sizes   r refresh{filter_help}   q quit"
                 )
             },
             |message| format!("Error: {message}"),
@@ -1069,6 +1113,7 @@ impl App {
             }
             KeyCode::Char('h') if self.recursive => self.toggle_hide_without_linked(),
             KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('c') => self.start_size_scan(),
             KeyCode::Char('l') => {
                 if let Some((repository_index, worktree)) = self.selected_worktree() {
                     match self.repositories[repository_index]
@@ -1415,7 +1460,10 @@ impl App {
         let selected_identity = self.selected_identity();
         for group in &mut self.repositories {
             match group.repository.list_worktrees() {
-                Ok(worktrees) => group.worktrees = worktrees,
+                Ok(worktrees) => {
+                    group.sizes = vec![SizeState::Uncalculated; worktrees.len()];
+                    group.worktrees = worktrees;
+                }
                 Err(error) => {
                     self.message = Some(format!("{error:#}"));
                     return;
@@ -1435,6 +1483,86 @@ impl App {
             .as_ref()
             .and_then(|identity| self.row_for_identity(identity))
             .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
+        if self.sizes_enabled && self.mode == ExploreMode::Worktrees {
+            self.start_size_scan();
+        }
+    }
+
+    fn start_size_scan(&mut self) {
+        self.sizes_enabled = true;
+        self.size_generation = self.size_generation.wrapping_add(1);
+        let generation = self.size_generation;
+        let worktrees: Vec<(usize, usize, PathBuf)> = self
+            .repositories
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(repository_index, group)| {
+                group.sizes = group
+                    .worktrees
+                    .iter()
+                    .map(|worktree| {
+                        if worktree.available && worktree.head.is_some() {
+                            SizeState::Pending
+                        } else {
+                            SizeState::Uncalculated
+                        }
+                    })
+                    .collect();
+                group
+                    .worktrees
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, worktree)| worktree.available && worktree.head.is_some())
+                    .map(move |(worktree_index, worktree)| {
+                        (repository_index, worktree_index, worktree.path.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let sender = self.size_sender.clone();
+        thread::spawn(move || {
+            worktrees
+                .into_par_iter()
+                .for_each(|(repository_index, worktree_index, path)| {
+                    let result = directory_size(&path).map_err(|error| format!("{error:#}"));
+                    let _ = sender.send(SizeResult {
+                        generation,
+                        repository_index,
+                        worktree_index,
+                        result,
+                    });
+                });
+        });
+    }
+
+    fn sizes_pending(&self) -> bool {
+        self.repositories.iter().any(|group| {
+            group
+                .sizes
+                .iter()
+                .any(|size| matches!(size, SizeState::Pending))
+        })
+    }
+
+    fn process_size_results(&mut self) {
+        while let Ok(result) = self.size_receiver.try_recv() {
+            if result.generation != self.size_generation {
+                continue;
+            }
+            if let Some(size) = self
+                .repositories
+                .get_mut(result.repository_index)
+                .and_then(|group| group.sizes.get_mut(result.worktree_index))
+            {
+                *size = match result.result {
+                    Ok(bytes) => SizeState::Ready(bytes),
+                    Err(error) => {
+                        self.message = Some(error.clone());
+                        SizeState::Failed(error)
+                    }
+                };
+            }
+        }
     }
 
     fn group_is_visible(&self, group: &RepositoryGroup) -> bool {
@@ -1474,6 +1602,51 @@ fn handle_scroll_key(key: KeyEvent, offset: &mut usize, len: usize, page_size: u
         KeyCode::End => *offset = len.saturating_sub(1),
         _ => {}
     }
+}
+
+fn format_size(bytes: u64) -> String {
+    Formatter::new()
+        .with_scales(Scales::Binary())
+        .with_units("B")
+        .format(bytes as f64)
+}
+
+fn size_label(size: &SizeState) -> String {
+    match size {
+        SizeState::Uncalculated => "--".to_owned(),
+        SizeState::Pending => "…".to_owned(),
+        SizeState::Ready(bytes) => format_size(*bytes),
+        SizeState::Failed(error) => {
+            let _ = error;
+            "ERR".to_owned()
+        }
+    }
+}
+
+fn repository_size(sizes: &[SizeState]) -> String {
+    if sizes
+        .iter()
+        .any(|size| matches!(size, SizeState::Failed(_)))
+    {
+        return "ERR".to_owned();
+    }
+    if sizes.iter().any(|size| matches!(size, SizeState::Pending)) {
+        return "…".to_owned();
+    }
+    if sizes
+        .iter()
+        .any(|size| matches!(size, SizeState::Uncalculated))
+    {
+        return "--".to_owned();
+    }
+    sizes
+        .iter()
+        .filter_map(|size| match size {
+            SizeState::Ready(bytes) => Some(*bytes),
+            _ => None,
+        })
+        .try_fold(0_u64, u64::checked_add)
+        .map_or_else(|| "ERR".to_owned(), format_size)
 }
 
 fn relative_age(timestamp: i64) -> String {
@@ -1649,6 +1822,92 @@ mod tests {
             app.selected_identity(),
             Some(TreeIdentity::Worktree(_, WorktreeKey::Main))
         ));
+    }
+
+    #[test]
+    fn size_column_starts_empty_and_repository_sums_worktrees() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        assert_eq!(size_label(&app.repositories[0].sizes[0]), "--");
+        assert_eq!(repository_size(&app.repositories[0].sizes), "--");
+
+        app.repositories[0].sizes = vec![SizeState::Ready(1024), SizeState::Ready(2048)];
+        assert_eq!(
+            repository_size(&app.repositories[0].sizes),
+            format_size(3072)
+        );
+    }
+
+    #[test]
+    fn size_column_renders_on_repository_and_worktree_rows() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        let backend = TestBackend::new(100, 8);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("table should render");
+        let lines = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(lines[1].contains("--"));
+        assert!(lines[2].contains("--"));
+
+        app.repositories[0].sizes[0] = SizeState::Ready(1024);
+        terminal
+            .draw(|frame| app.render(frame))
+            .expect("table should render");
+        let lines = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let label = format_size(1024);
+        assert!(lines[1].contains(&label));
+        assert!(lines[2].contains(&label));
+    }
+
+    #[test]
+    fn c_calculates_scanned_worktree_size() {
+        let (directory, repository) = repository_manager();
+        std::fs::write(directory.path().join("sample"), b"test")
+            .expect("sample file should be written");
+        let expected = directory_size(directory.path()).expect("size should calculate");
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        app.repositories[0].worktrees[0].head = Some("12345678".to_owned());
+
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("size scan should start");
+        assert!(matches!(app.repositories[0].sizes[0], SizeState::Pending));
+        let result = app
+            .size_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("size scan should finish");
+        assert_eq!(result.result.expect("size scan should succeed"), expected);
+    }
+
+    #[test]
+    fn missing_head_keeps_size_placeholder() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        assert!(app.repositories[0].worktrees[0].head.is_none());
+
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("size scan should start");
+
+        assert_eq!(size_label(&app.repositories[0].sizes[0]), "--");
+        assert_eq!(repository_size(&app.repositories[0].sizes), "--");
+        assert!(!app.sizes_pending());
     }
 
     #[test]
