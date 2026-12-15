@@ -26,7 +26,7 @@ struct Args {
     directory: PathBuf,
 
     /// Also scan immediate child directories for Git repositories
-    #[arg(long)]
+    #[arg(long, short)]
     recursive: bool,
 
     /// Manage local branches instead of worktrees

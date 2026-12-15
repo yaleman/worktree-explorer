@@ -227,10 +227,14 @@ impl RepositoryManager {
             .worktrees()
             .context("failed to enumerate linked worktrees")?
         {
-            let key = WorktreeKey::Linked(proxy.id().to_string());
+            let proxy_id = proxy
+                .id()
+                .context("Failed to convert worktree ID to string")?
+                .to_string();
+            let key = WorktreeKey::Linked(proxy_id.clone());
             let path = proxy
                 .base()
-                .with_context(|| format!("failed to read the path for worktree {}", proxy.id()))?;
+                .with_context(|| format!("failed to read the path for worktree {}", proxy_id))?;
             let locked = proxy.is_locked();
             let available = path.is_dir();
             let (head, committed_at, branch) = proxy
@@ -442,14 +446,17 @@ impl RepositoryManager {
         }
         let repository = gix::open(&info.path)
             .with_context(|| format!("failed to open worktree {}", info.path.display()))?;
-        let head = match repository.head_id() {
-            Ok(head) => head,
-            Err(gix::reference::head_id::Error::PeelToId(
-                gix::head::peel::into_id::Error::Unborn { .. },
-            )) => return Ok(Vec::new()),
-            Err(error) => return Err(error).context("failed to resolve worktree HEAD"),
-        };
-        log_from_id(&head)
+        match repository.head_id() {
+            Ok(head) => log_from_id(&head),
+
+            Err(error) => {
+                if error.is_not_found() {
+                    Ok(Vec::new())
+                } else {
+                    Err(error).context("failed to resolve worktree HEAD")
+                }
+            }
+        }
     }
 
     pub fn log_branch(&self, name: &str) -> Result<Vec<LogEntry>> {
@@ -637,16 +644,15 @@ pub fn discover_repositories(path: &Path, recursive: bool) -> Result<Vec<Reposit
             &mut repositories,
             RepositoryManager::from_repository(&repository)?,
         ),
-        Err(gix::discover::Error::Discover(gix::discover::upwards::Error::NoGitRepository {
-            ..
-        })) => {}
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to discover a Git repository from {}",
-                    search_root.display()
-                )
-            });
+            if !error.is_not_found() {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to discover a Git repository from {}",
+                        search_root.display()
+                    )
+                });
+            }
         }
     }
 
