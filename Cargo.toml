@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.104"
 clap = { version = "4.6.6", features = ["env", "derive"] }
 crossterm = "0.29.0"
-gix = { version = "0.87.1", default-features = false, features = ["revision", "status", "max-performance-safe", "sha1"] }
+gix = { version = "0.89.0", default-features = false, features = ["revision", "status", "max-performance-safe", "sha1"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [dev-dependencies]
