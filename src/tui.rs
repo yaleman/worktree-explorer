@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     io::{self},
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
@@ -96,6 +97,32 @@ enum ExploreMode {
     Branches,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SortMode {
+    #[default]
+    Name,
+    SizeDescending,
+    SizeAscending,
+}
+
+impl SortMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Name => Self::SizeDescending,
+            Self::SizeDescending => Self::SizeAscending,
+            Self::SizeAscending => Self::Name,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::SizeDescending => "size ↓",
+            Self::SizeAscending => "size ↑",
+        }
+    }
+}
+
 impl DeletionMode {
     fn force(self) -> bool {
         matches!(self, Self::Force)
@@ -154,6 +181,7 @@ struct RepositoryGroup {
     worktrees: Vec<WorktreeInfo>,
     branches: Vec<BranchInfo>,
     sizes: Vec<SizeState>,
+    size_requests: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +215,7 @@ struct App {
     hide_without_linked: bool,
     page_size: usize,
     mode: ExploreMode,
+    sort_mode: SortMode,
     sizes_enabled: bool,
     size_generation: u64,
     size_sender: Sender<SizeResult>,
@@ -210,6 +239,7 @@ impl App {
                 };
                 Ok(RepositoryGroup {
                     sizes: vec![SizeState::Uncalculated; worktrees.len()],
+                    size_requests: vec![0; worktrees.len()],
                     repository,
                     worktrees,
                     branches,
@@ -237,6 +267,7 @@ impl App {
             } else {
                 ExploreMode::Worktrees
             },
+            sort_mode: SortMode::Name,
             sizes_enabled: false,
             size_generation: 0,
             size_sender,
@@ -368,7 +399,7 @@ impl App {
             ""
         };
         let help = self.message.as_deref().map_or_else(
-            || format!("↑/↓ or j/k select   PgUp/PgDn page   l logs   s status   d delete   r refresh{filter_help}   q quit"),
+            || format!("↑/↓ or j/k select   PgUp/PgDn page   l logs   i info   d delete   r refresh{filter_help}   q quit"),
             |message| format!("Error: {message}"),
         );
         let style = if self.message.is_some() {
@@ -497,7 +528,7 @@ impl App {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Branch status "),
+                    .title(" Branch info "),
             )
             .scroll((offset.min(u16::MAX as usize) as u16, 0));
         frame.render_widget(paragraph, chunks[0]);
@@ -570,11 +601,8 @@ impl App {
             .constraints([Constraint::Min(3), Constraint::Length(2)])
             .split(area);
         let mut rows = Vec::new();
-        for group in self
-            .repositories
-            .iter()
-            .filter(|group| self.group_is_visible(group))
-        {
+        for group_index in self.ordered_group_indices() {
+            let group = &self.repositories[group_index];
             rows.push(Row::new(vec![
                 Cell::from(Line::from(vec![
                     Span::styled("▾ ", Style::default().fg(Color::Magenta)),
@@ -585,8 +613,10 @@ impl App {
                 ])),
                 Cell::from(repository_size(&group.sizes)),
             ]));
-            let last_index = group.worktrees.len().saturating_sub(1);
-            for (worktree_index, worktree) in group.worktrees.iter().enumerate() {
+            let worktree_indices = self.ordered_worktree_indices(group);
+            let last_index = worktree_indices.len().saturating_sub(1);
+            for (display_index, worktree_index) in worktree_indices.into_iter().enumerate() {
+                let worktree = &group.worktrees[worktree_index];
                 let row_index = rows.len();
                 let mut markers = Vec::new();
                 if matches!(worktree.key, WorktreeKey::Main) {
@@ -613,7 +643,7 @@ impl App {
                 } else {
                     Color::DarkGray
                 });
-                let connector = if worktree_index == last_index {
+                let connector = if display_index == last_index {
                     "  └─ "
                 } else {
                     "  ├─ "
@@ -666,7 +696,8 @@ impl App {
                     ""
                 };
                 format!(
-                    "↑/↓ or j/k select   PgUp/PgDn page   l logs   s status   d delete   c sizes   r refresh{filter_help}   q quit"
+                    "↑/↓ or j/k select   PgUp/PgDn page   l logs   i info   s sort: {}   d delete   c sizes   r refresh{filter_help}   q quit",
+                    self.sort_mode.label()
                 )
             },
             |message| format!("Error: {message}"),
@@ -753,7 +784,7 @@ impl App {
                 ])
             }));
         }
-        let title = format!(" Status — {} ", worktree.path.display());
+        let title = format!(" Info — {} ", worktree.path.display());
         let paragraph = Paragraph::new(lines)
             .block(Block::default().borders(Borders::ALL).title(title))
             .scroll((offset.min(u16::MAX as usize) as u16, 0));
@@ -957,6 +988,8 @@ impl App {
                             .saturating_add(1)
                             .min(self.row_count().saturating_sub(1))
                     }
+                    KeyCode::Home => self.selected = 0,
+                    KeyCode::End => self.selected = self.row_count().saturating_sub(1),
                     KeyCode::PageUp => self.selected = self.selected.saturating_sub(page_size),
                     KeyCode::PageDown => {
                         self.selected = self
@@ -985,7 +1018,7 @@ impl App {
                             self.message = Some("select a branch, not a repository".to_owned());
                         }
                     }
-                    KeyCode::Char('s') => {
+                    KeyCode::Char('i') => {
                         if let Some((repository_index, branch)) = self.selected_branch() {
                             match self.repositories[repository_index]
                                 .repository
@@ -1105,6 +1138,8 @@ impl App {
             KeyCode::PageUp => {
                 self.selected = self.selected.saturating_sub(self.page_size);
             }
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = self.row_count().saturating_sub(1),
             KeyCode::PageDown => {
                 self.selected = self
                     .selected
@@ -1114,6 +1149,7 @@ impl App {
             KeyCode::Char('h') if self.recursive => self.toggle_hide_without_linked(),
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('c') => self.start_size_scan(),
+            KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('l') => {
                 if let Some((repository_index, worktree)) = self.selected_worktree() {
                     match self.repositories[repository_index]
@@ -1133,7 +1169,7 @@ impl App {
                     self.message = Some("select a worktree, not a repository".to_owned());
                 }
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('i') => {
                 if let Some((repository_index, worktree)) = self.selected_worktree() {
                     match self.repositories[repository_index]
                         .repository
@@ -1319,6 +1355,73 @@ impl App {
             .sum()
     }
 
+    fn ordered_group_indices(&self) -> Vec<usize> {
+        let mut indices = self
+            .repositories
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| self.group_is_visible(group).then_some(index))
+            .collect::<Vec<_>>();
+        indices.sort_by(|&left, &right| {
+            let left_group = &self.repositories[left];
+            let right_group = &self.repositories[right];
+            let by_size = if self.mode == ExploreMode::Worktrees {
+                compare_sizes(
+                    repository_total_bytes(&left_group.sizes),
+                    repository_total_bytes(&right_group.sizes),
+                    self.sort_mode,
+                )
+            } else {
+                Ordering::Equal
+            };
+            by_size.then_with(|| {
+                left_group
+                    .repository
+                    .root()
+                    .cmp(right_group.repository.root())
+            })
+        });
+        indices
+    }
+
+    fn ordered_worktree_indices(&self, group: &RepositoryGroup) -> Vec<usize> {
+        let mut indices = (0..group.worktrees.len()).collect::<Vec<_>>();
+        indices.sort_by(|&left, &right| {
+            let left_tree = &group.worktrees[left];
+            let right_tree = &group.worktrees[right];
+            let left_linked = !matches!(left_tree.key, WorktreeKey::Main);
+            let right_linked = !matches!(right_tree.key, WorktreeKey::Main);
+            left_linked
+                .cmp(&right_linked)
+                .then_with(|| {
+                    compare_sizes(
+                        size_bytes(&group.sizes[left]),
+                        size_bytes(&group.sizes[right]),
+                        self.sort_mode,
+                    )
+                })
+                .then_with(|| {
+                    left_tree
+                        .reference_label()
+                        .cmp(right_tree.reference_label())
+                })
+                .then_with(|| left_tree.path.cmp(&right_tree.path))
+        });
+        indices
+    }
+
+    fn cycle_sort(&mut self) {
+        let selected_identity = self.selected_identity();
+        self.sort_mode = self.sort_mode.next();
+        if self.sort_mode != SortMode::Name && !self.sizes_enabled {
+            self.start_size_scan();
+        }
+        self.selected = selected_identity
+            .as_ref()
+            .and_then(|identity| self.row_for_identity(identity))
+            .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
+    }
+
     fn selected_branch(&self) -> Option<(usize, BranchInfo)> {
         let mut row = 0;
         for (repository_index, group) in self.repositories.iter().enumerate() {
@@ -1342,18 +1445,17 @@ impl App {
 
     fn selected_worktree(&self) -> Option<(usize, WorktreeInfo)> {
         let mut row = 0;
-        for (repository_index, group) in self.repositories.iter().enumerate() {
-            if !self.group_is_visible(group) {
-                continue;
-            }
+        for repository_index in self.ordered_group_indices() {
+            let group = &self.repositories[repository_index];
             if self.selected == row {
                 return None;
             }
             row += 1;
             if self.selected < row + group.worktrees.len() {
+                let worktree_indices = self.ordered_worktree_indices(group);
                 return Some((
                     repository_index,
-                    group.worktrees[self.selected - row].clone(),
+                    group.worktrees[worktree_indices[self.selected - row]].clone(),
                 ));
             }
             row += group.worktrees.len();
@@ -1386,11 +1488,8 @@ impl App {
             return None;
         }
         let mut row = 0;
-        for group in self
-            .repositories
-            .iter()
-            .filter(|group| self.group_is_visible(group))
-        {
+        for repository_index in self.ordered_group_indices() {
+            let group = &self.repositories[repository_index];
             if self.selected == row {
                 return Some(TreeIdentity::Repository(
                     group.repository.root().to_path_buf(),
@@ -1398,9 +1497,12 @@ impl App {
             }
             row += 1;
             if self.selected < row + group.worktrees.len() {
+                let worktree_indices = self.ordered_worktree_indices(group);
                 return Some(TreeIdentity::Worktree(
                     group.repository.root().to_path_buf(),
-                    group.worktrees[self.selected - row].key.clone(),
+                    group.worktrees[worktree_indices[self.selected - row]]
+                        .key
+                        .clone(),
                 ));
             }
             row += group.worktrees.len();
@@ -1431,17 +1533,15 @@ impl App {
             return None;
         }
         let mut row = 0;
-        for group in self
-            .repositories
-            .iter()
-            .filter(|group| self.group_is_visible(group))
-        {
+        for repository_index in self.ordered_group_indices() {
+            let group = &self.repositories[repository_index];
             let root = group.repository.root();
             if identity == &TreeIdentity::Repository(root.to_path_buf()) {
                 return Some(row);
             }
             row += 1;
-            for worktree in &group.worktrees {
+            for worktree_index in self.ordered_worktree_indices(group) {
+                let worktree = &group.worktrees[worktree_index];
                 if identity == &TreeIdentity::Worktree(root.to_path_buf(), worktree.key.clone()) {
                     return Some(row);
                 }
@@ -1452,8 +1552,16 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        let selected_identity = self.selected_identity();
         self.message = None;
         self.refresh_preserving_message();
+        if self.mode == ExploreMode::Worktrees
+            && self.message.is_none()
+            && matches!(selected_identity, Some(TreeIdentity::Worktree(_, _)))
+            && self.selected_identity() == selected_identity
+        {
+            self.recalculate_selected_size();
+        }
     }
 
     fn refresh_preserving_message(&mut self) {
@@ -1461,8 +1569,22 @@ impl App {
         for group in &mut self.repositories {
             match group.repository.list_worktrees() {
                 Ok(worktrees) => {
-                    group.sizes = vec![SizeState::Uncalculated; worktrees.len()];
-                    group.worktrees = worktrees;
+                    let previous_worktrees = std::mem::replace(&mut group.worktrees, worktrees);
+                    let previous_sizes = std::mem::take(&mut group.sizes);
+                    let previous_requests = std::mem::take(&mut group.size_requests);
+                    for worktree in &group.worktrees {
+                        let previous_index = previous_worktrees.iter().position(|previous| {
+                            previous.key == worktree.key && previous.path == worktree.path
+                        });
+                        group
+                            .sizes
+                            .push(previous_index.map_or(SizeState::Uncalculated, |index| {
+                                previous_sizes[index].clone()
+                            }));
+                        group
+                            .size_requests
+                            .push(previous_index.map_or(0, |index| previous_requests[index]));
+                    }
                 }
                 Err(error) => {
                     self.message = Some(format!("{error:#}"));
@@ -1483,12 +1605,10 @@ impl App {
             .as_ref()
             .and_then(|identity| self.row_for_identity(identity))
             .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
-        if self.sizes_enabled && self.mode == ExploreMode::Worktrees {
-            self.start_size_scan();
-        }
     }
 
     fn start_size_scan(&mut self) {
+        let selected_identity = self.selected_identity();
         self.sizes_enabled = true;
         self.size_generation = self.size_generation.wrapping_add(1);
         let generation = self.size_generation;
@@ -1508,6 +1628,7 @@ impl App {
                         }
                     })
                     .collect();
+                group.size_requests = vec![generation; group.worktrees.len()];
                 group
                     .worktrees
                     .iter()
@@ -1533,6 +1654,48 @@ impl App {
                     });
                 });
         });
+        self.selected = selected_identity
+            .as_ref()
+            .and_then(|identity| self.row_for_identity(identity))
+            .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
+    }
+
+    fn recalculate_selected_size(&mut self) {
+        let Some((repository_index, worktree)) = self.selected_worktree() else {
+            return;
+        };
+        let Some(worktree_index) = self.repositories[repository_index]
+            .worktrees
+            .iter()
+            .position(|candidate| candidate.key == worktree.key)
+        else {
+            return;
+        };
+        let selected_identity = self.selected_identity();
+        self.sizes_enabled = true;
+        self.size_generation = self.size_generation.wrapping_add(1);
+        let generation = self.size_generation;
+        let group = &mut self.repositories[repository_index];
+        group.size_requests[worktree_index] = generation;
+        if worktree.available && worktree.head.is_some() {
+            group.sizes[worktree_index] = SizeState::Pending;
+            let sender = self.size_sender.clone();
+            thread::spawn(move || {
+                let result = directory_size(&worktree.path).map_err(|error| format!("{error:#}"));
+                let _ = sender.send(SizeResult {
+                    generation,
+                    repository_index,
+                    worktree_index,
+                    result,
+                });
+            });
+        } else {
+            group.sizes[worktree_index] = SizeState::Uncalculated;
+        }
+        self.selected = selected_identity
+            .as_ref()
+            .and_then(|identity| self.row_for_identity(identity))
+            .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
     }
 
     fn sizes_pending(&self) -> bool {
@@ -1545,8 +1708,15 @@ impl App {
     }
 
     fn process_size_results(&mut self) {
+        let selected_identity = self.selected_identity();
+        let mut changed = false;
         while let Ok(result) = self.size_receiver.try_recv() {
-            if result.generation != self.size_generation {
+            if self
+                .repositories
+                .get(result.repository_index)
+                .and_then(|group| group.size_requests.get(result.worktree_index))
+                != Some(&result.generation)
+            {
                 continue;
             }
             if let Some(size) = self
@@ -1554,6 +1724,7 @@ impl App {
                 .get_mut(result.repository_index)
                 .and_then(|group| group.sizes.get_mut(result.worktree_index))
             {
+                changed = true;
                 *size = match result.result {
                     Ok(bytes) => SizeState::Ready(bytes),
                     Err(error) => {
@@ -1562,6 +1733,12 @@ impl App {
                     }
                 };
             }
+        }
+        if changed && self.mode == ExploreMode::Worktrees {
+            self.selected = selected_identity
+                .as_ref()
+                .and_then(|identity| self.row_for_identity(identity))
+                .unwrap_or_else(|| self.selected.min(self.row_count().saturating_sub(1)));
         }
     }
 
@@ -1611,6 +1788,38 @@ fn format_size(bytes: u64) -> String {
         .format(bytes as f64)
 }
 
+fn size_bytes(size: &SizeState) -> Option<u64> {
+    match size {
+        SizeState::Ready(bytes) => Some(*bytes),
+        _ => None,
+    }
+}
+
+fn repository_total_bytes(sizes: &[SizeState]) -> Option<u64> {
+    sizes
+        .iter()
+        .map(size_bytes)
+        .try_fold(0_u64, |total, bytes| total.checked_add(bytes?))
+}
+
+fn compare_sizes(left: Option<u64>, right: Option<u64>, mode: SortMode) -> Ordering {
+    match mode {
+        SortMode::Name => Ordering::Equal,
+        SortMode::SizeDescending | SortMode::SizeAscending => match (left, right) {
+            (Some(left), Some(right)) => {
+                if mode == SortMode::SizeDescending {
+                    right.cmp(&left)
+                } else {
+                    left.cmp(&right)
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        },
+    }
+}
+
 fn size_label(size: &SizeState) -> String {
     match size {
         SizeState::Uncalculated => "--".to_owned(),
@@ -1639,14 +1848,7 @@ fn repository_size(sizes: &[SizeState]) -> String {
     {
         return "--".to_owned();
     }
-    sizes
-        .iter()
-        .filter_map(|size| match size {
-            SizeState::Ready(bytes) => Some(*bytes),
-            _ => None,
-        })
-        .try_fold(0_u64, u64::checked_add)
-        .map_or_else(|| "ERR".to_owned(), format_size)
+    repository_total_bytes(sizes).map_or_else(|| "ERR".to_owned(), format_size)
 }
 
 fn relative_age(timestamp: i64) -> String {
@@ -1801,6 +2003,40 @@ mod tests {
     }
 
     #[test]
+    fn home_and_end_select_list_boundaries() {
+        let (_first_directory, first_repository) = repository_manager();
+        let (_second_directory, second_repository) = repository_manager();
+        let mut worktrees = App::new(vec![first_repository, second_repository], true, false)
+            .expect("application should initialize");
+        worktrees
+            .handle_worktree_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+            .expect("end should be handled");
+        assert_eq!(worktrees.selected, worktrees.row_count() - 1);
+        worktrees
+            .handle_worktree_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+            .expect("home should be handled");
+        assert_eq!(worktrees.selected, 0);
+
+        let (_directory, repository) = repository_manager();
+        let mut branches =
+            App::new(vec![repository], false, true).expect("application should initialize");
+        branches.repositories[0].branches.push(BranchInfo {
+            name: "main".to_owned(),
+            head: "12345678".to_owned(),
+            committed_at: 0,
+            checked_out_paths: Vec::new(),
+        });
+        branches
+            .handle_branch_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE))
+            .expect("end should be handled");
+        assert_eq!(branches.selected, 1);
+        branches
+            .handle_branch_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE))
+            .expect("home should be handled");
+        assert_eq!(branches.selected, 0);
+    }
+
+    #[test]
     fn age_format_uses_largest_relevant_unit() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1911,6 +2147,233 @@ mod tests {
     }
 
     #[test]
+    fn sort_cycles_repositories_and_worktrees_without_losing_selection() {
+        let (_first_directory, first_repository) = repository_manager();
+        let (_second_directory, second_repository) = repository_manager();
+        let mut app = App::new(vec![first_repository, second_repository], true, false)
+            .expect("application should initialize");
+        app.repositories[0].worktrees[0].branch = Some("zeta".to_owned());
+        app.repositories[0].worktrees.push(WorktreeInfo {
+            key: WorktreeKey::Linked("alpha".to_owned()),
+            path: PathBuf::from("alpha"),
+            head: Some("12345678".to_owned()),
+            committed_at: None,
+            branch: Some("alpha".to_owned()),
+            locked: false,
+            available: true,
+        });
+        app.repositories[0].worktrees.push(WorktreeInfo {
+            key: WorktreeKey::Linked("beta".to_owned()),
+            path: PathBuf::from("beta"),
+            head: Some("12345678".to_owned()),
+            committed_at: None,
+            branch: Some("beta".to_owned()),
+            locked: false,
+            available: true,
+        });
+        app.repositories[0].sizes = vec![
+            SizeState::Ready(200),
+            SizeState::Ready(300),
+            SizeState::Ready(100),
+        ];
+        app.repositories[1].worktrees[0].branch = Some("beta".to_owned());
+        app.repositories[1].sizes = vec![SizeState::Ready(200)];
+        app.sizes_enabled = true;
+
+        let name_order = app.ordered_group_indices();
+        assert!(
+            app.repositories[name_order[0]].repository.root()
+                < app.repositories[name_order[1]].repository.root()
+        );
+
+        assert_eq!(
+            app.ordered_worktree_indices(&app.repositories[0]),
+            vec![0, 1, 2]
+        );
+        let identity = TreeIdentity::Worktree(
+            app.repositories[0].repository.root().to_path_buf(),
+            WorktreeKey::Linked("alpha".to_owned()),
+        );
+        app.selected = app
+            .row_for_identity(&identity)
+            .expect("worktree should be visible");
+        app.cycle_sort();
+        assert_eq!(app.sort_mode, SortMode::SizeDescending);
+        assert_eq!(app.ordered_group_indices()[0], 0);
+        assert_eq!(
+            app.ordered_worktree_indices(&app.repositories[0]),
+            vec![0, 1, 2]
+        );
+        assert_eq!(app.selected_identity(), Some(identity.clone()));
+
+        app.cycle_sort();
+        assert_eq!(app.sort_mode, SortMode::SizeAscending);
+        assert_eq!(app.ordered_group_indices()[0], 1);
+        assert_eq!(
+            app.ordered_worktree_indices(&app.repositories[0]),
+            vec![0, 2, 1]
+        );
+        assert_eq!(app.selected_identity(), Some(identity));
+
+        app.cycle_sort();
+        assert_eq!(app.sort_mode, SortMode::Name);
+    }
+
+    #[test]
+    fn arriving_size_keeps_the_selected_worktree() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        app.repositories[0].worktrees[0].branch = Some("zeta".to_owned());
+        app.repositories[0].worktrees.push(WorktreeInfo {
+            key: WorktreeKey::Linked("alpha".to_owned()),
+            path: PathBuf::from("alpha"),
+            head: Some("12345678".to_owned()),
+            committed_at: None,
+            branch: Some("alpha".to_owned()),
+            locked: false,
+            available: true,
+        });
+        app.repositories[0].sizes = vec![SizeState::Pending, SizeState::Pending];
+        app.sort_mode = SortMode::SizeDescending;
+        let identity = TreeIdentity::Worktree(
+            app.repositories[0].repository.root().to_path_buf(),
+            WorktreeKey::Linked("alpha".to_owned()),
+        );
+        app.selected = app
+            .row_for_identity(&identity)
+            .expect("worktree should be visible");
+        app.size_sender
+            .send(SizeResult {
+                generation: app.size_generation,
+                repository_index: 0,
+                worktree_index: 0,
+                result: Ok(1024),
+            })
+            .expect("size result should be sent");
+
+        app.process_size_results();
+
+        assert_eq!(app.selected_identity(), Some(identity));
+    }
+
+    #[test]
+    fn i_opens_worktree_info() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
+            .expect("info key should be handled");
+
+        assert!(matches!(app.view, View::Status { .. }));
+    }
+
+    #[test]
+    fn sorting_by_size_starts_scan_when_needed() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .expect("sort mode should change");
+
+        assert_eq!(app.sort_mode, SortMode::SizeDescending);
+        assert!(app.sizes_enabled);
+    }
+
+    #[test]
+    fn recalculating_selected_worktree_preserves_other_sizes_and_results() {
+        let (_directory, repository) = repository_manager();
+        let mut app =
+            App::new(vec![repository], false, false).expect("application should initialize");
+        app.repositories[0].worktrees[0].head = Some("12345678".to_owned());
+        app.repositories[0].worktrees.push(WorktreeInfo {
+            key: WorktreeKey::Linked("other".to_owned()),
+            path: PathBuf::from("other"),
+            head: Some("87654321".to_owned()),
+            committed_at: None,
+            branch: Some("other".to_owned()),
+            locked: false,
+            available: true,
+        });
+        app.repositories[0].sizes = vec![SizeState::Ready(10), SizeState::Pending];
+        app.repositories[0].size_requests = vec![0, 0];
+        app.sizes_enabled = true;
+        let main = TreeIdentity::Worktree(
+            app.repositories[0].repository.root().to_path_buf(),
+            WorktreeKey::Main,
+        );
+        app.selected = app
+            .row_for_identity(&main)
+            .expect("main worktree should be visible");
+
+        app.recalculate_selected_size();
+
+        assert!(matches!(app.repositories[0].sizes[0], SizeState::Pending));
+        assert!(matches!(app.repositories[0].sizes[1], SizeState::Pending));
+        assert_eq!(app.repositories[0].size_requests[1], 0);
+        app.size_sender
+            .send(SizeResult {
+                generation: 0,
+                repository_index: 0,
+                worktree_index: 1,
+                result: Ok(20),
+            })
+            .expect("other result should be sent");
+        app.process_size_results();
+        assert!(matches!(app.repositories[0].sizes[1], SizeState::Ready(20)));
+        assert_eq!(app.selected_identity(), Some(main));
+
+        let request_ids = app.repositories[0].size_requests.clone();
+        app.selected = 0;
+        app.recalculate_selected_size();
+        assert_eq!(app.repositories[0].size_requests, request_ids);
+    }
+
+    #[test]
+    fn r_recalculates_only_selected_worktree_and_c_rescans_all() {
+        let (_first_directory, first_repository) = repository_manager();
+        let (_second_directory, second_repository) = repository_manager();
+        let mut app = App::new(vec![first_repository, second_repository], true, false)
+            .expect("application should initialize");
+        app.repositories[0].sizes[0] = SizeState::Ready(10);
+        app.repositories[1].sizes[0] = SizeState::Ready(20);
+        app.sizes_enabled = true;
+        let selected = TreeIdentity::Worktree(
+            app.repositories[0].repository.root().to_path_buf(),
+            WorktreeKey::Main,
+        );
+        app.selected = app
+            .row_for_identity(&selected)
+            .expect("worktree should be visible");
+
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .expect("refresh should be handled");
+
+        assert_eq!(size_label(&app.repositories[0].sizes[0]), "--");
+        assert!(matches!(app.repositories[1].sizes[0], SizeState::Ready(20)));
+        assert_eq!(app.repositories[1].size_requests[0], 0);
+        assert_eq!(app.selected_identity(), Some(selected));
+
+        for group in &mut app.repositories {
+            group.worktrees[0].head = Some("12345678".to_owned());
+        }
+        app.handle_worktree_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("full scan should be handled");
+
+        assert!(
+            app.repositories
+                .iter()
+                .all(|group| matches!(group.sizes[0], SizeState::Pending))
+        );
+        assert_eq!(
+            app.repositories[0].size_requests[0],
+            app.repositories[1].size_requests[0]
+        );
+    }
+
+    #[test]
     fn recursive_filter_keeps_only_repositories_with_linked_worktrees() {
         let (_first_directory, first_repository) = repository_manager();
         let (_second_directory, second_repository) = repository_manager();
@@ -1925,6 +2388,7 @@ mod tests {
             locked: false,
             available: true,
         });
+        app.repositories[1].sizes.push(SizeState::Uncalculated);
 
         assert_eq!(app.row_count(), 5);
         app.toggle_hide_without_linked();

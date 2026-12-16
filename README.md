@@ -13,6 +13,8 @@ column shows `--` until then, and the repository row shows the sum of its
 worktrees. The scan includes file contents under each checkout, including
 untracked files and Git metadata, without following symbolic links.
 Worktrees with no HEAD or an unavailable checkout keep `--` in the size column.
+Pressing **c** again recalculates every scanned worktree. Press **r** with a
+worktree selected to refresh the list and recalculate only that worktree's size.
 
 ## Build
 
@@ -70,15 +72,23 @@ Branch mode can also be combined with `--recursive`.
 | --- | --- |
 | ↑ / ↓ or j / k | Move or scroll |
 | Page Up / Page Down | Move or scroll one page |
+| Home / End | Select the first or last list row |
 | h (recursive mode) | Hide or show repositories without linked worktrees |
 | l | Show the selected worktree or branch's latest commits |
-| s | Show status and upstream information |
+| i | Show worktree or branch information |
+| s (worktree mode) | Cycle name, largest first, and smallest first sorting |
 | d | Delete the selected linked worktree or local branch |
 | c (worktree mode) | Calculate worktree sizes |
-| r | Refresh the worktree list |
+| r | Refresh the list and recalculate the selected worktree's size |
 | Esc or q | Return to the worktree list |
 | q from the worktree list | Quit |
 | Ctrl-C | Quit immediately |
+
+Name sorting orders repository paths, then branch names. Size sorting orders
+repositories by their total and worktrees by their individual sizes. Unknown
+sizes sort last; choosing a size sort starts the size scan if needed.
+The primary checkout always appears first within its repository, regardless of
+branch name or sort mode.
 
 ## Deleting worktrees
 
@@ -95,7 +105,7 @@ does not delete its Git branch.
 ## Branch mode
 
 Branch mode lists local branches with their latest commit and any worktree
-where they are checked out. `l` shows branch history. `s` shows the configured
+where they are checked out. `l` shows branch history. `i` shows the configured
 upstream and ahead/behind counts; checked-out branches also show nonzero
 working-tree change counts. `d` deletes a local branch after confirmation.
 Checked-out branches cannot be deleted, and unmerged branches require the
