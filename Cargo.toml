@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.104"
-clap = { version = "4.6.6", features = ["env", "derive"] }
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["env", "derive"] }
 crossterm = "0.29.0"
 gix = { version = "0.91.0", default-features = false, features = [
     "revision",
